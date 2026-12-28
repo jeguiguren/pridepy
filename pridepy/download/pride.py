@@ -488,13 +488,13 @@ class PrideProvider(Provider):
 
         A re-fetched part can be hit by the same error, hence the rounds.
         """
-        download_url = next(
-            location["value"]
-            for location in file_record["publicFileLocations"]
-            if location["name"] == "Aspera Protocol"
-        )
+        download_url = PrideProvider._get_download_url(file_record, "aspera")
+        failed: List[Tuple[int, int]] = []
         for repair_round in range(1, PrideProvider.ASPERA_REPAIR_ROUNDS + 1):
-            ranges = PrideProvider._find_aspera_error_ranges(local_path)
+            # A re-fetch that failed may have overwritten the error response that
+            # marks its range and nothing after it, so those ranges are kept.
+            ranges = sorted({*PrideProvider._find_aspera_error_ranges(local_path), *failed})
+            failed = []
             if not ranges:
                 logging.warning(f"{local_path}: no Aspera error response found to repair")
                 return False
@@ -525,8 +525,8 @@ class PrideProvider(Provider):
                         check=True,
                     )
                 except subprocess.CalledProcessError as error:
-                    # Its error response is still in the file, so the next round retries it.
                     logging.warning(f"{local_path}: re-fetching {start}:{end} failed: {error}")
+                    failed.append((start, end))
             valid, reason = _provider_util.validate_download(local_path, expected_checksum)
             if valid:
                 logging.info(f"{local_path}: repaired, checksum matches")
@@ -544,15 +544,15 @@ class PrideProvider(Provider):
     ) -> Tuple[bool, str]:
         """``validate_download``, repairing an Aspera download whose checksum is wrong."""
         valid, reason = _provider_util.validate_download(local_path, expected_checksum)
-        if (
-            protocol == "aspera"
-            and expected_checksum
-            and "checksum mismatch" in reason
-            and PrideProvider._repair_aspera_download(
-                file_record, local_path, expected_checksum, aspera_maximum_bandwidth
-            )
-        ):
-            return True, "ok"
+        if protocol == "aspera" and expected_checksum and "checksum mismatch" in reason:
+            try:
+                if PrideProvider._repair_aspera_download(
+                    file_record, local_path, expected_checksum, aspera_maximum_bandwidth
+                ):
+                    return True, "ok"
+            except Exception:
+                # The caller still has whole-file retries and other protocols to try.
+                logging.exception(f"{local_path}: Aspera repair failed")
         return valid, reason
 
     @staticmethod

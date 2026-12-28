@@ -100,6 +100,28 @@ def test_bad_refetch_is_repaired_in_the_next_round(tmp_path, bad_refetch):
     assert (tmp_path / "a.raw").read_bytes() == ORIGINAL
 
 
+def test_range_whose_refetch_stopped_midway_is_fetched_again(tmp_path):
+    ascp = FakeAscp(damaged(50_000), ORIGINAL)
+
+    def stops_midway_once(argv, check):
+        ascp(argv, check)
+        if len(ascp.ranges) == 2:  # the error's marker is overwritten, its end is not
+            with open(argv[-1], "r+b") as handle:
+                handle.seek(50_100)
+                handle.write(ERROR[100:])
+            raise subprocess.CalledProcessError(1, argv)
+
+    assert download(tmp_path, stops_midway_once)
+    assert ascp.ranges[1] == ascp.ranges[2]
+
+
+def test_error_during_repair_falls_back_to_a_whole_file_retry(tmp_path):
+    ascp = FakeAscp(damaged(50_000), ORIGINAL)
+    with patch.object(PrideProvider, "_find_aspera_error_ranges", side_effect=OSError("boom")):
+        assert download(tmp_path, ascp, retries=2)
+    assert ascp.ranges == [None, None]
+
+
 def test_damage_without_an_error_response_retries_the_whole_file(tmp_path):
     corrupted = b"X" * 10 + ORIGINAL[10:]
     ascp = FakeAscp(corrupted, ORIGINAL)
