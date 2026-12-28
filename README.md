@@ -17,6 +17,8 @@ You can:
 The downloader supports `ftp`, `aspera`, `s3`, and `globus`.  
 By default it starts with FTP, falls back across the remaining protocols when needed, and validates downloaded files (non-empty, and checksum validation when enabled).
 
+EBI's Aspera server sometimes writes a short error response over part of a file. When an Aspera download fails its checksum, only the damaged parts are fetched again, over Aspera, before the whole file is retried.
+
 ## Requirements
 
 - Python `>=3.9`

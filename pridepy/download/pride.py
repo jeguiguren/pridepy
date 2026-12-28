@@ -15,6 +15,7 @@ shared ``transport`` / ``util`` helpers — they do NOT call back into the
 """
 import importlib.resources
 import logging
+import mmap
 import os
 import platform
 import re
@@ -23,7 +24,7 @@ import time
 import urllib
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import ClassVar, Dict, List, Optional
+from typing import ClassVar, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 import boto3
@@ -63,6 +64,15 @@ class PrideProvider(Provider):
     )
     S3_BUCKET: ClassVar[str] = "pride-public"
     PROTOCOL_ORDER: ClassVar[List[str]] = ["aspera", "s3", "ftp", "globus"]
+
+    # When its storage backend drops a connection, EBI's Aspera server writes the
+    # backend's ~200-byte error response over the file's data and carries on: ascp
+    # succeeds and the size is right, but the checksum isn't.
+    ASPERA_ERROR_PATTERN: ClassVar["re.Pattern[bytes]"] = re.compile(
+        rb"<Error><Code>(?:.{0,4096}?</Error>)?", re.DOTALL
+    )
+    ASPERA_REPAIR_MARGIN_BYTES: ClassVar[int] = 2**20
+    ASPERA_REPAIR_ROUNDS: ClassVar[int] = 3
 
     @staticmethod
     def matches(accession: str) -> bool:
@@ -452,6 +462,100 @@ class PrideProvider(Provider):
             )
 
     @staticmethod
+    def _find_aspera_error_ranges(file_path: str) -> List[Tuple[int, int]]:
+        """Return the ``[start, end)`` ranges to re-fetch: each error response
+        written into the file plus a margin, overlapping ranges merged."""
+        size = os.path.getsize(file_path)
+        margin = PrideProvider.ASPERA_REPAIR_MARGIN_BYTES
+        ranges: List[Tuple[int, int]] = []
+        with open(file_path, "rb") as handle, mmap.mmap(
+            handle.fileno(), 0, access=mmap.ACCESS_READ
+        ) as content:
+            for match in PrideProvider.ASPERA_ERROR_PATTERN.finditer(content):
+                start = max(0, match.start() - margin)
+                end = min(size, match.end() + margin)
+                if ranges and start <= ranges[-1][1]:
+                    start = ranges.pop()[0]
+                ranges.append((start, end))
+        return ranges
+
+    @staticmethod
+    def _repair_aspera_download(
+        file_record: Dict, local_path: str, expected_checksum: str, maximum_bandwidth: str
+    ) -> bool:
+        """Re-fetch over Aspera only the parts of ``local_path`` that hold a server
+        error response, in place. Returns True once the checksum matches.
+
+        A re-fetched part can be hit by the same error, hence the rounds.
+        """
+        download_url = PrideProvider._get_download_url(file_record, "aspera")
+        failed: List[Tuple[int, int]] = []
+        for repair_round in range(1, PrideProvider.ASPERA_REPAIR_ROUNDS + 1):
+            # A re-fetch that failed may have overwritten the error response that
+            # marks its range and nothing after it, so those ranges are kept.
+            ranges = sorted({*PrideProvider._find_aspera_error_ranges(local_path), *failed})
+            failed = []
+            if not ranges:
+                logging.warning(f"{local_path}: no Aspera error response found to repair")
+                return False
+            logging.info(
+                f"{local_path}: re-fetching {len(ranges)} damaged range(s), "
+                f"{sum(end - start for start, end in ranges)} bytes "
+                f"(round {repair_round}/{PrideProvider.ASPERA_REPAIR_ROUNDS}): {ranges[:20]}"
+            )
+            for start, end in ranges:
+                try:
+                    # With -@, ascp writes the range at its own offset and leaves
+                    # the rest of an existing file as it is.
+                    subprocess.run(
+                        [
+                            PrideProvider.get_ascp_binary(),
+                            "-QT",
+                            "-P",
+                            "33001",
+                            "-l",
+                            maximum_bandwidth,
+                            "-i",
+                            PrideProvider.get_aspera_key(),
+                            "-@",
+                            f"{start}:{end}",
+                            download_url,
+                            local_path,
+                        ],
+                        check=True,
+                    )
+                except subprocess.CalledProcessError as error:
+                    logging.warning(f"{local_path}: re-fetching {start}:{end} failed: {error}")
+                    failed.append((start, end))
+            valid, reason = _provider_util.validate_download(local_path, expected_checksum)
+            if valid:
+                logging.info(f"{local_path}: repaired, checksum matches")
+                return True
+            logging.warning(f"{local_path}: still invalid after repair: {reason}")
+        return False
+
+    @staticmethod
+    def _validate_or_repair(
+        file_record: Dict,
+        local_path: str,
+        expected_checksum: Optional[str],
+        protocol: str,
+        aspera_maximum_bandwidth: str,
+    ) -> Tuple[bool, str]:
+        """``validate_download``, repairing an Aspera download whose checksum is wrong."""
+        valid, reason = _provider_util.validate_download(local_path, expected_checksum)
+        if protocol == "aspera" and expected_checksum and "checksum mismatch" in reason:
+            try:
+                if PrideProvider._repair_aspera_download(
+                    file_record, local_path, expected_checksum, aspera_maximum_bandwidth
+                ):
+                    return True, "ok"
+            except Exception:
+                # The caller still has whole-file retries and other protocols to try.
+                logging.exception(f"{local_path}: Aspera repair failed")
+        return valid, reason
+
+    @staticmethod
     def download_files_from_globus(
         file_list_json: List[Dict], output_folder, skip_if_downloaded_already,
         parallel_files: int = 1,
@@ -829,7 +933,13 @@ class PrideProvider(Provider):
                         f"Protocol {protocol} failed for {file_record['fileName']}: {error}"
                     )
 
-                valid, reason = _provider_util.validate_download(local_path, expected_checksum)
+                valid, reason = PrideProvider._validate_or_repair(
+                    file_record,
+                    local_path,
+                    expected_checksum,
+                    protocol,
+                    aspera_maximum_bandwidth,
+                )
                 if valid:
                     logging.info(
                         f"File {file_record['fileName']} downloaded successfully via {protocol}"
@@ -1030,7 +1140,13 @@ class PrideProvider(Provider):
             expected_checksum = checksum_map.get(file_record["fileName"])
             local_path = PrideProvider._resolve_local_path(file_record, output_folder)
             logging.info("Validating [%d/%d] %s", i, len(file_list_json), file_record["fileName"])
-            valid, reason = _provider_util.validate_download(local_path, expected_checksum)
+            valid, reason = PrideProvider._validate_or_repair(
+                file_record,
+                local_path,
+                expected_checksum,
+                primary_protocol,
+                aspera_maximum_bandwidth,
+            )
             if valid:
                 continue
 
